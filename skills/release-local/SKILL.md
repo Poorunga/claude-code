@@ -3,6 +3,8 @@ name: release-local
 description: 输入上游 tag（如 v2.8.4），将该版本与本仓库自研改动组合，构建并切换本机 ccb。
 ---
 
+合并上游或将自研改动应用到目标 tag 时，按冲突涉及的特性核对提交历史：上游开发的特性以上游实现为准，`Poorunga <2744323@qq.com>` 开发的特性以我们的实现为准。
+
 1. 从仓库根目录运行同级 sync-upstream skill 的 `bash skills/sync-upstream/sync.sh`，记下输出的上游 SHA U。用 `git check-ref-format "refs/tags/$tag"` 检查参数，再用 `git fetch --no-tags upstream "refs/tags/$tag"` 和 `git rev-parse 'FETCH_HEAD^{commit}'` 取得基线 T。抓取失败时结束发布。
 2. 在 main 的干净工作区获取 origin/main，合入 fork 的新提交，再合入 U。处理冲突时保留双方功能，运行相应测试。记录新的 main SHA M，分别对原 main、origin/main 和 U 运行 `git merge-base --is-ancestor` 验证后普通推送 main。发布范围是已进入 main 的自研修改。
 3. 在用户的 Codex worktrees 目录下新建以 tag、M 和本次运行唯一后缀命名的目录，在其中以仓库名创建 detached worktree，基线为 T。在源仓库执行 `git diff --binary --full-index --no-ext-diff --no-textconv "$U" "$M" --` 写入 worktree 外的临时补丁；非空时在候选工作区运行 `git apply --3way --index`。检查退出状态和未合并路径，并根据目标版本接口适配冲突。确认全部改动已落地，再继续构建。保留原 main 历史。
