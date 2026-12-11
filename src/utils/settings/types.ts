@@ -365,6 +365,39 @@ export const SettingsSchema = lazySchema(() =>
       permissions: PermissionsSchema()
         .optional()
         .describe('Tool usage permissions configuration'),
+      // Named provider profiles — allows multiple OpenAI-compatible endpoints
+      // and one Anthropic-compatible endpoint to coexist in settings without
+      // overwriting each other. The login wizard writes here; managedEnv reads
+      // the active profile and injects the right env vars at startup.
+      openaiProfiles: z
+        .array(
+          z.object({
+            name: z
+              .string()
+              .describe('Unique name for this profile (usually the base URL)'),
+            baseUrl: z.string().optional(),
+            apiKey: z.string().optional(),
+            haikuModel: z.string().optional(),
+            sonnetModel: z.string().optional(),
+            opusModel: z.string().optional(),
+          }),
+        )
+        .optional()
+        .describe('Saved OpenAI-compatible provider configurations'),
+      activeOpenaiProfile: z
+        .string()
+        .optional()
+        .describe('Name of the currently active OpenAI-compatible profile'),
+      anthropicProfile: z
+        .object({
+          baseUrl: z.string().optional(),
+          apiKey: z.string().optional(),
+          haikuModel: z.string().optional(),
+          sonnetModel: z.string().optional(),
+          opusModel: z.string().optional(),
+        })
+        .optional()
+        .describe('Saved Anthropic-compatible (custom endpoint) configuration'),
       modelType: z
         .enum(['anthropic', 'openai', 'gemini', 'grok'])
         .optional()

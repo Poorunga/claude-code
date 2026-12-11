@@ -22,9 +22,31 @@ import { openBrowser } from '../utils/browser.js';
 import { logError } from '../utils/log.js';
 import { getSettings_DEPRECATED, updateSettingsForSource } from '../utils/settings/settings.js';
 import { CHINA_LLM_PROVIDERS, type ProviderPreset, resolveChinaProviderBaseURL } from 'src/utils/chinaLlmProviders.js';
+import {
+  type OpenAIProfile,
+  openAIProfileFromEnv,
+  openAIProfileToEnv,
+  saveNamedOpenAIProfile,
+  upsertOpenAIProfile,
+} from 'src/utils/model/providerProfiles.js';
 import { Select } from './CustomSelect/select.js';
 import { Spinner } from './Spinner.js';
 import TextInput from './TextInput.js';
+
+/**
+ * Saved OpenAI-compatible endpoints, including a config that only lives in
+ * settings.env (saved before profiles existed) so it isn't dropped when a
+ * second endpoint is added.
+ */
+function listSavedOpenAIProfiles(): OpenAIProfile[] {
+  const saved = getSettings_DEPRECATED()?.openaiProfiles ?? [];
+  const envUrl = process.env.OPENAI_BASE_URL;
+  if (envUrl && !saved.some(p => p.baseUrl === envUrl || p.name === envUrl)) {
+    const legacy = openAIProfileFromEnv(envUrl);
+    if (legacy) return [legacy, ...saved];
+  }
+  return saved;
+}
 
 type Props = {
   onDone(): void;
@@ -48,12 +70,14 @@ type OAuthStatus =
     } // Custom platform: configure API endpoint and model names
   | {
       state: 'openai_chat_api';
+      name: string;
+      originalName?: string;
       baseUrl: string;
       apiKey: string;
       haikuModel: string;
       sonnetModel: string;
       opusModel: string;
-      activeField: 'base_url' | 'api_key' | 'haiku_model' | 'sonnet_model' | 'opus_model';
+      activeField: 'name' | 'base_url' | 'api_key' | 'haiku_model' | 'sonnet_model' | 'opus_model';
     } // OpenAI Chat Completions API platform
   | {
       state: 'chatgpt_subscription';
@@ -78,6 +102,7 @@ type OAuthStatus =
   | { state: 'creating_api_key' } // Got access token, creating API key
   | { state: 'about_to_retry'; nextState: OAuthStatus }
   | { state: 'success'; token?: string }
+  | { state: 'openai_profile_select'; justSaved?: string } // List saved OpenAI-compatible endpoints: edit one or add another
   | {
       state: 'error';
       message: string;
@@ -385,6 +410,7 @@ export function ConsoleOAuthFlow({
       )}
       <Box paddingLeft={1} flexDirection="column" gap={1}>
         <OAuthStatusMessage
+          key={oauthStatus.state}
           oauthStatus={oauthStatus}
           mode={mode}
           startingMessage={startingMessage}
@@ -550,14 +576,19 @@ function OAuthStatusMessage({
                   });
                 } else if (value === 'openai_chat_api') {
                   logEvent('tengu_openai_chat_api_selected', {});
+                  if (listSavedOpenAIProfiles().length > 0) {
+                    setOAuthStatus({ state: 'openai_profile_select' });
+                    return;
+                  }
                   setOAuthStatus({
                     state: 'openai_chat_api',
+                    name: '',
                     baseUrl: process.env.OPENAI_BASE_URL ?? '',
                     apiKey: process.env.OPENAI_API_KEY ?? '',
                     haikuModel: process.env.OPENAI_DEFAULT_HAIKU_MODEL ?? '',
                     sonnetModel: process.env.OPENAI_DEFAULT_SONNET_MODEL ?? '',
                     opusModel: process.env.OPENAI_DEFAULT_OPUS_MODEL ?? '',
-                    activeField: 'base_url',
+                    activeField: 'name',
                   });
                 } else if (value === 'china_providers') {
                   logEvent('tengu_china_providers_selected', {});
@@ -689,8 +720,17 @@ function OAuthStatusMessage({
         if (finalVals.haiku_model) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = finalVals.haiku_model;
         if (finalVals.sonnet_model) env.ANTHROPIC_DEFAULT_SONNET_MODEL = finalVals.sonnet_model;
         if (finalVals.opus_model) env.ANTHROPIC_DEFAULT_OPUS_MODEL = finalVals.opus_model;
+        // Keep the Anthropic-compatible endpoint in its own settings field so
+        // it survives switching to (and back from) another provider.
         const { error } = updateSettingsForSource('userSettings', {
           modelType: 'anthropic',
+          anthropicProfile: {
+            baseUrl: finalVals.base_url,
+            apiKey: finalVals.api_key,
+            haikuModel: finalVals.haiku_model,
+            sonnetModel: finalVals.sonnet_model,
+            opusModel: finalVals.opus_model,
+          },
           env,
         } as unknown as Parameters<typeof updateSettingsForSource>[1]);
         if (error) {
@@ -806,19 +846,12 @@ function OAuthStatusMessage({
     }
 
     case 'openai_chat_api': {
-      type OpenAIField = 'base_url' | 'api_key' | 'haiku_model' | 'sonnet_model' | 'opus_model';
-      const OPENAI_FIELDS: OpenAIField[] = ['base_url', 'api_key', 'haiku_model', 'sonnet_model', 'opus_model'];
-      const op = oauthStatus as {
-        state: 'openai_chat_api';
-        activeField: OpenAIField;
-        baseUrl: string;
-        apiKey: string;
-        haikuModel: string;
-        sonnetModel: string;
-        opusModel: string;
-      };
-      const { activeField, baseUrl, apiKey, haikuModel, sonnetModel, opusModel } = op;
+      type OpenAIField = 'name' | 'base_url' | 'api_key' | 'haiku_model' | 'sonnet_model' | 'opus_model';
+      const OPENAI_FIELDS: OpenAIField[] = ['name', 'base_url', 'api_key', 'haiku_model', 'sonnet_model', 'opus_model'];
+      const { activeField, name, originalName, baseUrl, apiKey, haikuModel, sonnetModel, opusModel } = oauthStatus;
+      const [formError, setFormError] = useState('');
       const openaiDisplayValues: Record<OpenAIField, string> = {
+        name,
         base_url: baseUrl,
         api_key: apiKey,
         haiku_model: haikuModel,
@@ -836,6 +869,8 @@ function OAuthStatusMessage({
           const s = {
             state: 'openai_chat_api' as const,
             activeField: newActive ?? activeField,
+            name,
+            originalName,
             baseUrl,
             apiKey,
             haikuModel,
@@ -843,6 +878,8 @@ function OAuthStatusMessage({
             opusModel,
           };
           switch (field) {
+            case 'name':
+              return { ...s, name: value };
             case 'base_url':
               return { ...s, baseUrl: value };
             case 'api_key':
@@ -855,61 +892,47 @@ function OAuthStatusMessage({
               return { ...s, opusModel: value };
           }
         },
-        [activeField, baseUrl, apiKey, haikuModel, sonnetModel, opusModel],
+        [activeField, name, originalName, baseUrl, apiKey, haikuModel, sonnetModel, opusModel],
       );
 
       const doOpenAISave = useCallback(() => {
         const finalVals = { ...openaiDisplayValues, [activeField]: openaiInputValue };
-        const env: Record<string, string | undefined> = {
-          OPENAI_AUTH_MODE: undefined,
-        };
-
-        // Validate base_url if provided
-        if (finalVals.base_url) {
-          try {
-            new URL(finalVals.base_url);
-          } catch {
-            setOAuthStatus({
-              state: 'error',
-              message: 'Invalid base URL: please enter a full URL including protocol (e.g., https://api.example.com)',
-              toRetry: {
-                state: 'openai_chat_api',
-                baseUrl: '',
-                apiKey: '',
-                haikuModel: '',
-                sonnetModel: '',
-                opusModel: '',
-                activeField: 'base_url',
-              },
-            });
-            return;
-          }
-          env.OPENAI_BASE_URL = finalVals.base_url;
+        const result = saveNamedOpenAIProfile(
+          listSavedOpenAIProfiles(),
+          {
+            name: finalVals.name,
+            baseUrl: finalVals.base_url || undefined,
+            apiKey: finalVals.api_key || undefined,
+            haikuModel: finalVals.haiku_model || undefined,
+            sonnetModel: finalVals.sonnet_model || undefined,
+            opusModel: finalVals.opus_model || undefined,
+          },
+          originalName,
+        );
+        if ('error' in result) {
+          setFormError(result.error);
+          setOAuthStatus(buildOpenAIState(activeField, openaiInputValue, 'name'));
+          setOpenaiInputValue(finalVals.name);
+          setOpenaiInputCursorOffset(finalVals.name.length);
+          return;
         }
+        if (finalVals.base_url && !URL.canParse(finalVals.base_url)) {
+          setFormError('Enter a full base URL including the protocol.');
+          return;
+        }
+        const { profile, profiles } = result;
+        const profileName = profile.name;
+        const env = { ...openAIProfileToEnv(profile), OPENAI_AUTH_MODE: undefined };
 
-        if (finalVals.api_key) env.OPENAI_API_KEY = finalVals.api_key;
-        if (finalVals.haiku_model) env.OPENAI_DEFAULT_HAIKU_MODEL = finalVals.haiku_model;
-        if (finalVals.sonnet_model) env.OPENAI_DEFAULT_SONNET_MODEL = finalVals.sonnet_model;
-        if (finalVals.opus_model) env.OPENAI_DEFAULT_OPUS_MODEL = finalVals.opus_model;
         const settingsUpdate: Parameters<typeof updateSettingsForSource>[1] = {
           modelType: 'openai',
+          openaiProfiles: profiles,
+          activeOpenaiProfile: profileName,
           env: env as unknown as Record<string, string>,
         };
         const { error } = updateSettingsForSource('userSettings', settingsUpdate);
         if (error) {
-          setOAuthStatus({
-            state: 'error',
-            message: 'Failed to save settings. Please try again.',
-            toRetry: {
-              state: 'openai_chat_api',
-              baseUrl: finalVals.base_url ?? '',
-              apiKey: finalVals.api_key ?? '',
-              haikuModel: finalVals.haiku_model ?? '',
-              sonnetModel: finalVals.sonnet_model ?? '',
-              opusModel: finalVals.opus_model ?? '',
-              activeField: 'base_url',
-            },
-          });
+          setFormError('Failed to save settings. Please try again.');
         } else {
           for (const [k, v] of Object.entries(env)) {
             if (v === undefined) {
@@ -923,10 +946,9 @@ function OAuthStatusMessage({
           // ChatGPT Subscription login can't leak into the OpenAI Compatible path.
           clearOpenAIClientCache();
           void removeChatGPTAuth().catch(() => {});
-          setOAuthStatus({ state: 'success' });
-          void onDone();
+          setOAuthStatus({ state: 'openai_profile_select', justSaved: profileName });
         }
-      }, [activeField, openaiInputValue, openaiDisplayValues, setOAuthStatus, onDone]);
+      }, [activeField, openaiInputValue, openaiDisplayValues, setOAuthStatus, buildOpenAIState, originalName]);
 
       const handleOpenAIEnter = useCallback(() => {
         const idx = OPENAI_FIELDS.indexOf(activeField);
@@ -1009,6 +1031,8 @@ function OAuthStatusMessage({
           <Text bold>OpenAI Compatible API Setup</Text>
           <Text dimColor>Configure an OpenAI Chat Completions compatible endpoint (e.g. Ollama, DeepSeek, vLLM).</Text>
           <Box flexDirection="column" gap={1}>
+            {formError && <Text color="error">{formError}</Text>}
+            {renderOpenAIRow('name', 'Name     ')}
             {renderOpenAIRow('base_url', 'Base URL ')}
             {renderOpenAIRow('api_key', 'API Key  ', { mask: true })}
             {renderOpenAIRow('haiku_model', 'Haiku    ')}
@@ -1468,8 +1492,20 @@ function OAuthStatusMessage({
           OPENAI_DEFAULT_HAIKU_MODEL: modelId,
           OPENAI_DEFAULT_OPUS_MODEL: modelId,
         };
+        // Same treatment as the OpenAI Compatible path: keep a named profile so
+        // this preset can be switched back to from /model later.
+        const profiles = upsertOpenAIProfile(listSavedOpenAIProfiles(), {
+          name: baseUrl,
+          baseUrl,
+          apiKey: chinaKeyValue.trim(),
+          haikuModel: modelId,
+          sonnetModel: modelId,
+          opusModel: modelId,
+        });
         const settingsUpdate: Parameters<typeof updateSettingsForSource>[1] = {
           modelType: 'openai',
+          openaiProfiles: profiles,
+          activeOpenaiProfile: baseUrl,
           env: env as unknown as Record<string, string>,
         };
         const { error } = updateSettingsForSource('userSettings', settingsUpdate);
@@ -1492,8 +1528,7 @@ function OAuthStatusMessage({
           clearOpenAIClientCache();
           void removeChatGPTAuth().catch(() => {});
           logEvent('tengu_china_login_success', {});
-          setOAuthStatus({ state: 'success' });
-          void onDone();
+          setOAuthStatus({ state: 'openai_profile_select', justSaved: baseUrl });
         }
       }, [chinaKeyValue, provider, accessMode, modelId, onDone, setOAuthStatus]);
 
@@ -1677,6 +1712,84 @@ function OAuthStatusMessage({
           <Text color="permission">Retrying…</Text>
         </Box>
       );
+
+    case 'openai_profile_select': {
+      const profiles = listSavedOpenAIProfiles();
+      const activeName = getSettings_DEPRECATED()?.activeOpenaiProfile ?? process.env.OPENAI_BASE_URL;
+      const { justSaved } = oauthStatus;
+      const ADD = '__add__';
+      const DONE = '__done__';
+      const EDIT_PREFIX = 'edit:';
+      const describeModels = (p: OpenAIProfile): string =>
+        [...new Set([p.sonnetModel, p.opusModel, p.haikuModel].filter(Boolean))].join(', ') || 'no models set';
+
+      const options = [
+        ...(justSaved
+          ? [
+              {
+                label: (
+                  <Text>
+                    Done · <Text dimColor>finish setup</Text>
+                    {'\n'}
+                  </Text>
+                ),
+                value: DONE,
+              },
+            ]
+          : []),
+        {
+          label: (
+            <Text>
+              + Add new endpoint · <Text dimColor>keeps the ones below</Text>
+              {'\n'}
+            </Text>
+          ),
+          value: ADD,
+        },
+        ...profiles.map(p => ({
+          label: (
+            <Text>
+              {p.name === activeName ? <Text color="success">● </Text> : '○ '}
+              {p.name} · <Text dimColor>{describeModels(p)}</Text>
+              {p.name === activeName ? <Text dimColor> (active)</Text> : null}
+              {'\n'}
+            </Text>
+          ),
+          value: `${EDIT_PREFIX}${p.name}`,
+        })),
+      ];
+
+      return (
+        <Box flexDirection="column" gap={1} marginTop={1}>
+          {justSaved ? <Text color="success">✓ Saved {justSaved}</Text> : <Text bold>OpenAI Compatible Endpoints</Text>}
+          <Text dimColor>Select an endpoint to edit it, or add another. Switch between them later with /model.</Text>
+          <Box>
+            <Select
+              options={options}
+              onChange={value => {
+                if (value === DONE) {
+                  setOAuthStatus({ state: 'success' });
+                  void onDone();
+                  return;
+                }
+                const editing = value === ADD ? undefined : profiles.find(p => `${EDIT_PREFIX}${p.name}` === value);
+                setOAuthStatus({
+                  state: 'openai_chat_api',
+                  name: editing?.name ?? '',
+                  originalName: editing?.name,
+                  baseUrl: editing?.baseUrl ?? '',
+                  apiKey: editing?.apiKey ?? '',
+                  haikuModel: editing?.haikuModel ?? '',
+                  sonnetModel: editing?.sonnetModel ?? '',
+                  opusModel: editing?.opusModel ?? '',
+                  activeField: 'name',
+                });
+              }}
+            />
+          </Box>
+        </Box>
+      );
+    }
 
     case 'success':
       return (

@@ -14,6 +14,13 @@ import {
   formatModelPricing,
 } from '../modelCost.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
+import type { SettingsJson } from '../settings/types.js'
+import {
+  ANTHROPIC_PROFILE_NAME,
+  anthropicProfileFromEnv,
+  encodeProfileModelValue,
+  profileModelsByTier,
+} from './providerProfiles.js'
 import { checkOpus1mAccess, checkSonnet1mAccess } from './check1mAccess.js'
 import { getAPIProvider } from './providers.js'
 import { isModelAllowed } from './modelAllowlist.js'
@@ -552,7 +559,7 @@ function getKnownModelOption(model: string): ModelOption | null {
   }
 }
 
-export function getModelOptions(fastMode = false): ModelOption[] {
+function getModelOptionsCore(fastMode = false): ModelOption[] {
   const options = getModelOptionsBase(fastMode)
 
   // Add the custom model from the ANTHROPIC_CUSTOM_MODEL_OPTION env var
@@ -616,6 +623,80 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     }
     return filterModelOptionsByAllowlist(options)
   }
+}
+
+export function getModelOptions(fastMode = false): ModelOption[] {
+  const options = getModelOptionsCore(fastMode)
+  return [...options, ...getProviderProfileModelOptions(options)]
+}
+
+/**
+ * Picker entries for every saved provider profile, so configurations from
+ * separate /login runs coexist instead of overwriting each other.
+ *
+ * Values carry the profile identity (see providerProfiles.ts) rather than a
+ * plain model id; ModelPicker switches the provider on selection. The active
+ * OpenAI profile is skipped because the base options already describe it.
+ */
+function getProviderProfileModelOptions(
+  existing: ModelOption[],
+): ModelOption[] {
+  const settings: SettingsJson = getSettings_DEPRECATED() || {}
+  const provider = getAPIProvider()
+  const out: ModelOption[] = []
+
+  const appendProfileModels = (
+    kind: 'openai' | 'anthropic',
+    name: string,
+    description: string,
+    profile: { haikuModel?: string; sonnetModel?: string; opusModel?: string },
+  ): void => {
+    const seenModels = new Set<string>()
+    for (const { tier, model } of profileModelsByTier(profile)) {
+      // Presets such as the China providers point all three tiers at the same
+      // model; list it once.
+      if (seenModels.has(model)) continue
+      if (!isModelAllowed(model)) continue
+      seenModels.add(model)
+      out.push({
+        value: encodeProfileModelValue({ kind, name, tier }),
+        label: model,
+        description,
+        descriptionForModel: `${model} · ${description}`,
+      })
+    }
+  }
+
+  for (const profile of settings.openaiProfiles ?? []) {
+    if (
+      provider === 'openai' &&
+      settings.activeOpenaiProfile === profile.name
+    ) {
+      continue
+    }
+    appendProfileModels(
+      'openai',
+      profile.name,
+      `OpenAI-compatible · ${profile.name}`,
+      profile,
+    )
+  }
+
+  const anthropicProfile =
+    settings.anthropicProfile ?? anthropicProfileFromEnv()
+  if (anthropicProfile) {
+    // The Anthropic-compatible endpoint runs as "firstParty", so the base
+    // options cannot show its per-tier models — always list them here.
+    appendProfileModels(
+      'anthropic',
+      ANTHROPIC_PROFILE_NAME,
+      'Anthropic-compatible · custom endpoint',
+      anthropicProfile,
+    )
+  }
+
+  const existingValues = new Set(existing.map(opt => opt.value))
+  return out.filter(opt => !existingValues.has(opt.value))
 }
 
 /**

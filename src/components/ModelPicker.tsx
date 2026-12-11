@@ -33,6 +33,18 @@ import {
   parseUserSpecifiedModel,
 } from '../utils/model/model.js';
 import { getModelOptions } from '../utils/model/modelOptions.js';
+import {
+  ANTHROPIC_PROFILE_NAME,
+  anthropicProfileFromEnv,
+  anthropicProfileToEnv,
+  decodeProfileModelValue,
+  openAIProfileFromEnv,
+  openAIProfileToEnv,
+  profileModelForTier,
+  type ProfileModelSelection,
+  upsertOpenAIProfile,
+} from '../utils/model/providerProfiles.js';
+import { clearOpenAIClientCache } from '../services/api/openai/client.js';
 import { getSettingsForSource, updateSettingsForSource } from '../utils/settings/settings.js';
 import { ConfigurableShortcutHint } from './ConfigurableShortcutHint.js';
 import { Select } from './CustomSelect/index.js';
@@ -192,10 +204,21 @@ export function ModelPicker({
     { context: 'ModelPicker' },
   );
 
-  function handleSelect(value: string): void {
+  function handleSelect(selectedValue: string): void {
     logEvent('tengu_model_command_menu_effort', {
       effort: effort as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
+
+    // Entries for saved provider profiles switch the active provider first;
+    // the picker then proceeds with that profile's tier alias.
+    let value = selectedValue;
+    const profileSelection = decodeProfileModelValue(selectedValue);
+    if (profileSelection) {
+      const tier = activateProviderProfile(profileSelection);
+      if (!tier) return;
+      value = tier;
+    }
+
     if (!skipSettingsWrite) {
       // Prior comes from userSettings on disk — NOT merged settings (which
       // includes project/policy layers that must not leak into the user's
@@ -337,7 +360,69 @@ export function ModelPicker({
 
 function resolveOptionModel(value?: string): string | undefined {
   if (!value) return undefined;
-  return value === NO_PREFERENCE ? getDefaultMainLoopModel() : parseUserSpecifiedModel(value);
+  if (value === NO_PREFERENCE) return getDefaultMainLoopModel();
+  const profile = decodeProfileModelValue(value);
+  if (profile) {
+    const settings = getSettingsForSource('userSettings') ?? {};
+    const config =
+      profile.kind === 'openai'
+        ? settings.openaiProfiles?.find(p => p.name === profile.name)
+        : settings.anthropicProfile;
+    return config ? profileModelForTier(config, profile.tier) : undefined;
+  }
+  return parseUserSpecifiedModel(value);
+}
+
+/**
+ * Switch the active provider to the profile encoded in a picker value and
+ * return the tier alias to use as the model (tier aliases resolve through the
+ * profile's per-tier env vars). Returns null when the profile is gone.
+ */
+function activateProviderProfile(selection: ProfileModelSelection): string | null {
+  const settings = getSettingsForSource('userSettings') ?? {};
+  const applyEnv = (env: Record<string, string | undefined>): void => {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined || value === '') {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  };
+
+  if (selection.kind === 'openai') {
+    // Fall back to the live env for configs saved before profiles existed; the
+    // profile is materialized and persisted on first use.
+    const existing =
+      settings.openaiProfiles?.find(p => p.name === selection.name) ?? openAIProfileFromEnv(selection.name);
+    if (!existing) return null;
+    const env = openAIProfileToEnv(existing);
+    applyEnv(env);
+    // A leftover ChatGPT login would otherwise take precedence.
+    delete process.env.OPENAI_AUTH_MODE;
+    // Base URL / key changed — rebuild the client on the next request.
+    clearOpenAIClientCache();
+    updateSettingsForSource('userSettings', {
+      modelType: 'openai',
+      openaiProfiles: upsertOpenAIProfile(settings.openaiProfiles, existing),
+      activeOpenaiProfile: existing.name,
+      // undefined clears any persisted ChatGPT auth mode
+      env: { ...env, OPENAI_AUTH_MODE: undefined } as unknown as Record<string, string>,
+    } as Parameters<typeof updateSettingsForSource>[1]);
+  } else {
+    if (selection.name !== ANTHROPIC_PROFILE_NAME) return null;
+    const existing = settings.anthropicProfile ?? anthropicProfileFromEnv();
+    if (!existing) return null;
+    const env = anthropicProfileToEnv(existing);
+    applyEnv(env);
+    updateSettingsForSource('userSettings', {
+      modelType: 'anthropic',
+      anthropicProfile: existing,
+      env: env as unknown as Record<string, string>,
+    } as Parameters<typeof updateSettingsForSource>[1]);
+  }
+
+  return selection.tier;
 }
 
 function EffortLevelIndicator({ effort }: { effort?: EffortLevel }): React.ReactNode {
